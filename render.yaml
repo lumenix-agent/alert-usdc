@@ -1,0 +1,18 @@
+# Render Blueprint for AlertUSDC (free plan)
+services:
+  - type: web
+    name: alertusdc
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install --no-cache-dir flask gunicorn
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --timeout 30
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: COINBASE_PRICE_URL
+        value: https://api.coinbase.com/v2/prices/USDC-USD/spot
+      - key: USDC_TIP_ADDRESS
+        sync: false
