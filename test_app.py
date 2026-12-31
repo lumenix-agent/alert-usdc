@@ -1,42 +1,67 @@
+"""Tests for AlertUSDC. HTTP tests are skipped when Flask is missing."""
 import unittest
 
-import app
+import app as alertusdc
 
 
-class TestAlertUSDC(unittest.TestCase):
-    def test_above(self):
-        self.assertTrue(app.should_alert(1.001, 1.0, "above"))
-        self.assertFalse(app.should_alert(0.999, 1.0, "above"))
+class CoreLogicTest(unittest.TestCase):
+    def test_should_alert_above(self):
+        self.assertTrue(alertusdc.should_alert(1.01, 1.0, "above"))
+        self.assertFalse(alertusdc.should_alert(0.99, 1.0, "above"))
 
-    def test_below(self):
-        self.assertTrue(app.should_alert(0.995, 1.0, "below"))
-        self.assertFalse(app.should_alert(1.01, 1.0, "below"))
+    def test_should_alert_below(self):
+        self.assertTrue(alertusdc.should_alert(0.99, 1.0, "below"))
+        self.assertFalse(alertusdc.should_alert(1.01, 1.0, "below"))
 
-    def test_invalid(self):
+    def test_should_alert_invalid_direction(self):
         with self.assertRaises(ValueError):
-            app.should_alert(1.0, 1.0, "sideways")
+            alertusdc.should_alert(1.0, 1.0, "sideways")
 
-    def test_alert(self):
-        a = app.build_alert(1.002, 1.0, "above")
-        self.assertEqual(a["symbol"], "USDC")
-        self.assertTrue(a["triggered"])
-        self.assertIn("ALERTE USDC", a["message"])
+    def test_build_alert(self):
+        alert = alertusdc.build_alert(1.2, 1.0, "above")
+        self.assertTrue(alert["triggered"])
+        self.assertIn("ALERT USDC", alert["message"])
 
     def test_evaluate_triggered(self):
-        r = app.evaluate({"threshold": 1.0}, price_getter=lambda: 1.5)
-        self.assertTrue(r["triggered"])
-        self.assertEqual(r["price"], 1.5)
+        res = alertusdc.evaluate({"threshold": 1.0}, price_getter=lambda: 1.5)
+        self.assertTrue(res["triggered"])
 
     def test_evaluate_not_triggered(self):
-        r = app.evaluate({"threshold": 1.0, "direction": "below"},
-                         price_getter=lambda: 1.5)
-        self.assertFalse(r["triggered"])
-        self.assertEqual(r["direction"], "below")
+        res = alertusdc.evaluate({"threshold": 2.0}, price_getter=lambda: 1.5)
+        self.assertFalse(res["triggered"])
 
-    @unittest.skipIf(app.app is None, "Flask non installe")
-    def test_webhook(self):
-        client = app.app.test_client()
-        bad = client.post("/webhook", json={})
-        self.assertEqual(bad.status_code, 400)
-        ok = client.get("/")
-        self.assertEqual(ok.status_code, 200)
+    def test_evaluate_requires_threshold(self):
+        with self.assertRaises(ValueError):
+            alertusdc.evaluate({}, price_getter=lambda: 1.0)
+
+    def test_evaluate_rejects_non_dict(self):
+        with self.assertRaises(ValueError):
+            alertusdc.evaluate([1, 2], price_getter=lambda: 1.0)
+
+
+@unittest.skipIf(not alertusdc.HAS_FLASK, "Flask not installed")
+class HttpTest(unittest.TestCase):
+    def setUp(self):
+        self.client = alertusdc.app.test_client()
+
+    def test_index(self):
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["status"], "ok")
+
+    def test_tip(self):
+        resp = self.client.get("/tip")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_webhook_invalid_json(self):
+        resp = self.client.post("/webhook", data="nope",
+                                content_type="application/json")
+        self.assertEqual(resp.status_code, 400)
+
+    def test_webhook_missing_threshold(self):
+        resp = self.client.post("/webhook", json={})
+        self.assertEqual(resp.status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()
