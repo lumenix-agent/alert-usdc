@@ -1,28 +1,43 @@
-"""AlertUSDC: alert when the USDC price crosses a threshold."""
-import html
+"""AlertUSDC core: depeg watchdog, config API, webhook delivery, HTTP router."""
 import json
 import os
+import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
-    from flask import Flask, Response, jsonify, request
-except ImportError:  # Flask optional: core logic + stdlib server still work
-    Flask = Response = jsonify = request = None
+    from flask import Flask, Response, request
+except ImportError:  # pragma: no cover - depends on environment
+    Flask = Response = request = None
+
+import alert_config
+from pages import render_index_html
 
 HAS_FLASK = Flask is not None
 DEFAULT_PRICE_URL = "https://api.coinbase.com/v2/prices/USDC-USD/spot"
+PRICE_URLS = {
+    "USDC": DEFAULT_PRICE_URL,
+    "USDT": "https://api.coinbase.com/v2/prices/USDT-USD/spot",
+    "DAI": "https://api.coinbase.com/v2/prices/DAI-USD/spot",
+}
+SUPPORTED_SYMBOLS = tuple(PRICE_URLS)
+PRESET_DEVIATIONS = (0.25, 0.5, 1.0)
+PEG = 1.0
 app = Flask(__name__) if HAS_FLASK else None
+_delivery_lock = threading.Lock()
 
 
 class UpstreamError(RuntimeError):
-    """Raised when the price provider cannot be reached or parsed."""
+    """Raised when the price provider or webhook target is unreachable."""
 
 
-def fetch_price(url=None, timeout=5.0):
-    target = url or os.environ.get("COINBASE_PRICE_URL", DEFAULT_PRICE_URL)
+def fetch_price(url=None, timeout=5.0, symbol="USDC"):
+    """Fetch the current stablecoin price from the configured provider."""
+    if url is None:
+        url = os.environ.get("COINBASE_PRICE_URL") or PRICE_URLS.get(
+            symbol, DEFAULT_PRICE_URL)
     try:
-        with urllib.request.urlopen(target, timeout=timeout) as resp:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = json.loads(resp.read().decode())
         return float(data["data"]["amount"])
     except Exception as exc:
@@ -30,6 +45,7 @@ def fetch_price(url=None, timeout=5.0):
 
 
 def should_alert(price, threshold, direction="above"):
+    """Return True when price crosses threshold (inclusive) for direction."""
     if direction == "above":
         return price >= threshold
     if direction == "below":
@@ -37,17 +53,67 @@ def should_alert(price, threshold, direction="above"):
     raise ValueError(f"invalid direction: {direction}")
 
 
+def deviation_percent(price, peg=PEG):
+    """Return the absolute deviation from the peg, in percent."""
+    return abs(price - peg) * 100.0
+
+
+def is_depegged(price, deviation, peg=PEG):
+    """Return True when the price deviates from peg by >= deviation %."""
+    # Round to absorb float noise (e.g. 0.9975 -> 0.25000000000000006).
+    return round(deviation_percent(price, peg), 6) >= float(deviation)
+
+
 def build_alert(price, threshold, direction, symbol="USDC"):
+    """Build the alert payload delivered to the webhook."""
     op = ">=" if direction == "above" else "<="
     msg = f"ALERT {symbol}: price {price:.4f} {op} threshold {threshold:.4f}"
     return {"symbol": symbol, "price": price, "threshold": threshold,
             "direction": direction, "triggered": True, "message": msg}
 
 
-def evaluate(payload, price_getter=fetch_price):
-    """Validate payload, fetch price and decide whether to alert."""
+def build_depeg_alert(price, deviation, symbol="USDC"):
+    """Build a depeg alert payload (price moved >= deviation % from $1)."""
+    actual = round(deviation_percent(price), 6)
+    msg = (f"ALERT {symbol}: price {price:.4f} broke its $1 peg "
+           f"({actual:.2f}% deviation >= {deviation:g}%)")
+    return {"symbol": symbol, "price": price, "deviation": deviation,
+            "actual_deviation": actual, "direction": "depeg",
+            "triggered": True, "message": msg}
+
+
+def _validate_symbol(payload):
+    """Extract and validate the asset symbol from a payload."""
+    symbol = str(payload.get("symbol", "USDC")).upper()
+    if symbol not in SUPPORTED_SYMBOLS:
+        raise ValueError(f"unsupported symbol: {symbol}")
+    return symbol
+
+
+def evaluate(payload, price_getter=None):
+    """Validate an alert request, fetch the price, apply its threshold.
+
+    Two modes: 'deviation' (percent away from the $1 peg) or the legacy
+    'threshold'/'direction' pair.
+    """
     if not isinstance(payload, dict):
         raise ValueError("payload must be a JSON object")
+    symbol = _validate_symbol(payload)
+    getter = price_getter or (lambda: fetch_price(symbol=symbol))
+    price = getter()
+    if "deviation" in payload:
+        try:
+            deviation = float(payload["deviation"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "deviation is required and must be a number") from exc
+        if not deviation > 0:
+            raise ValueError("deviation must be a positive number")
+        if is_depegged(price, deviation):
+            return build_depeg_alert(price, deviation, symbol)
+        return {"triggered": False, "price": price, "symbol": symbol,
+                "deviation": deviation,
+                "actual_deviation": round(deviation_percent(price), 6)}
     try:
         threshold = float(payload["threshold"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -55,66 +121,89 @@ def evaluate(payload, price_getter=fetch_price):
     direction = payload.get("direction", "above")
     if direction not in ("above", "below"):
         raise ValueError(f"invalid direction: {direction}")
-    price = price_getter()
     if should_alert(price, threshold, direction):
-        return build_alert(price, threshold, direction)
+        return build_alert(price, threshold, direction, symbol)
     return {"triggered": False, "price": price, "threshold": threshold,
             "direction": direction}
 
 
+def send_webhook(url, result, timeout=5.0):
+    """POST the alert payload to the webhook URL; return the HTTP status."""
+    if not url:
+        return None
+    body = json.dumps(result).encode()
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, data=body, timeout=timeout) as response:
+            return response.status
+    except Exception as exc:
+        raise UpstreamError(f"webhook delivery failed: {exc}") from exc
+
+
+def _config_payload(config):
+    """Build an evaluation payload from the saved configuration."""
+    if config.get("deviation"):
+        return {"symbol": config.get("symbol", "USDC"),
+                "deviation": config["deviation"]}
+    return {"symbol": config.get("symbol", "USDC"),
+            "threshold": config["target_price"],
+            "direction": config["direction"]}
+
+
+def run_alert(payload, price_getter=None):
+    """Evaluate a request (empty payload uses saved config) and deliver it."""
+    with _delivery_lock:
+        config = alert_config.get_config()
+        if payload == {}:
+            payload = _config_payload(config)
+        result = evaluate(payload, price_getter)
+        if result["triggered"] and config["webhook_url"]:
+            result["webhook_url"] = config["webhook_url"]
+            send_webhook(config["webhook_url"], result)
+        return result
+
+
+def build_test_payload(symbol="USDC"):
+    """Build the sample payload used by 'Send test alert'."""
+    return {"symbol": symbol, "test": True, "triggered": True,
+            "price": 0.995, "deviation": 0.5, "direction": "depeg",
+            "message": f"TEST ALERT {symbol}: this is a sample AlertUSDC "
+                       "depeg notification."}
+
+
+def send_test_alert():
+    """POST a sample payload to the configured webhook to verify delivery."""
+    config = alert_config.get_config()
+    url = config.get("webhook_url")
+    if not url:
+        raise ValueError("no webhook_url configured")
+    payload = build_test_payload(config.get("symbol", "USDC"))
+    status = send_webhook(url, payload)
+    return {"sent": True, "status": status, "payload": payload}
+
+
 def tip_address():
+    """Return the configured USDC tip-jar address."""
     return os.environ.get("USDC_TIP_ADDRESS", "0xYourUsdcAddress")
 
 
 def health_payload():
-    return {"status": "ok", "service": "AlertUSDC", "flask": HAS_FLASK}
+    """Return the /health payload."""
+    return {"status": "ok", "service": "AlertUSDC", "flask": HAS_FLASK,
+            "symbols": list(SUPPORTED_SYMBOLS)}
 
 
-CURL_EXAMPLE = (
-    "curl -X POST $BASE_URL/webhook \\\n"
-    "  -H 'Content-Type: application/json' \\\n"
-    "  -d '{\"threshold\": 1.0, \"direction\": \"above\"}'"
-)
-
-PAGE_TEMPLATE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AlertUSDC - USDC price alerts</title>
-<style>
-:root{--bg:#0b1020;--card:#141b33;--fg:#e8edff;--muted:#93a0c8;--acc:#4f8cff;--ok:#2ecc8f}
-*{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,sans-serif;
-background:radial-gradient(1200px 600px at 20% -10%,#1d2a55,var(--bg));color:var(--fg)}
-main{max-width:760px;margin:0 auto;padding:56px 20px}
-h1{font-size:2.4rem;margin:0 0 8px;letter-spacing:-.02em}
-.tag{color:var(--muted);margin:0 0 32px}
-.card{background:var(--card);border:1px solid #23305c;border-radius:16px;
-padding:22px;margin:0 0 18px}
-h2{font-size:1rem;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
-code,pre{font-family:ui-monospace,Menlo,monospace}
-pre{background:#0a0f1f;border-radius:12px;padding:14px;overflow:auto;color:#bcd0ff}
-.addr{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.addr code{background:#0a0f1f;padding:10px 12px;border-radius:10px;word-break:break-all}
-button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:10px 16px;
-font-weight:600;cursor:pointer}button:active{transform:scale(.98)}
-.pill{display:inline-flex;gap:8px;align-items:center;color:var(--ok);font-size:.9rem}
-.pill::before{content:'';width:8px;height:8px;border-radius:50%;background:var(--ok)}
-</style></head><body><main>
-<h1>AlertUSDC</h1>
-<p class="tag">Get alerted whenever the USDC price crosses your threshold.</p>
-<div class="card"><h2>Status</h2>
-<span class="pill">Live</span> &middot; <a href="/health" style="color:var(--acc)">/health</a>
-&middot; <a href="/tip" style="color:var(--acc)">/tip</a></div>
-<div class="card"><h2>Tip jar (USDC)</h2>
-<div class="addr"><code id="tip">{TIP_ADDRESS}</code>
-<button onclick="navigator.clipboard.writeText(document.getElementById('tip').innerText)">Copy address</button>
-</div><p class="tag" style="margin:12px 0 0">ERC-20 / equivalent USDC only. Thank you!</p></div>
-<div class="card"><h2>Trigger an alert with curl</h2><pre>{CURL_EXAMPLE}</pre></div>
-</main></body></html>"""
+def _json(status, payload):
+    return status, "application/json", json.dumps(payload)
 
 
-def render_index_html():
-    return PAGE_TEMPLATE.replace("{TIP_ADDRESS}", html.escape(tip_address())) \
-        .replace("{CURL_EXAMPLE}", html.escape(CURL_EXAMPLE))
+def _parse_json(body):
+    """Parse a JSON body; raise ValueError when it is not valid JSON."""
+    try:
+        return json.loads(body or "")
+    except ValueError as exc:
+        raise ValueError("invalid JSON body") from exc
 
 
 def dispatch(method, path, body=None):
@@ -123,53 +212,61 @@ def dispatch(method, path, body=None):
     if method == "GET" and path == "/":
         return 200, "text/html; charset=utf-8", render_index_html()
     if method == "GET" and path == "/health":
-        return 200, "application/json", json.dumps(health_payload())
+        return _json(200, health_payload())
     if method == "GET" and path == "/tip":
-        return 200, "application/json", json.dumps({"address": tip_address()})
-    if method == "POST" and path == "/webhook":
+        return _json(200, {"address": tip_address()})
+    if method == "GET" and path == "/api/config":
+        return _json(200, alert_config.get_config())
+    if method == "POST" and path == "/api/config":
         try:
-            payload = json.loads(body or "")
-        except ValueError:
-            payload = None
-        if payload is None:
-            return 400, "application/json", json.dumps({"error": "invalid JSON body"})
-        try:
-            result = evaluate(payload)
+            payload = _parse_json(body)
         except ValueError as exc:
-            return 400, "application/json", json.dumps({"error": str(exc)})
+            return _json(400, {"error": str(exc)})
+        try:
+            return _json(200, alert_config.update_config(payload))
+        except ValueError as exc:
+            return _json(400, {"error": str(exc)})
+    if method == "POST" and path == "/api/test-alert":
+        try:
+            return _json(200, send_test_alert())
+        except ValueError as exc:
+            return _json(400, {"error": str(exc)})
         except UpstreamError as exc:
-            return 502, "application/json", json.dumps({"error": str(exc)})
-        return 200, "application/json", json.dumps(result)
-    return 404, "application/json", json.dumps({"error": "not found"})
+            return _json(502, {"error": str(exc)})
+    if method == "POST" and path in ("/webhook", "/api/check"):
+        if path == "/api/check":
+            payload = {}
+        else:
+            try:
+                payload = _parse_json(body)
+            except ValueError as exc:
+                return _json(400, {"error": str(exc)})
+        try:
+            return _json(200, run_alert(payload))
+        except ValueError as exc:
+            return _json(400, {"error": str(exc)})
+        except UpstreamError as exc:
+            return _json(502, {"error": str(exc)})
+    return _json(404, {"error": "not found"})
 
 
 def register_routes(flask_app):
-    """Attach HTTP routes; only called when Flask is importable."""
+    """Expose the same routes through Flask when it is available."""
+    def bridge(method):
+        def view(**kwargs):
+            body = request.get_data(as_text=True) or None
+            status, ctype, text = dispatch(method, request.path, body)
+            return Response(text, status=status, mimetype=ctype.split(";")[0])
+        view.__name__ = method.lower() + view.__name__
+        return view
 
-    @flask_app.get("/")
-    def index():
-        return Response(render_index_html(), mimetype="text/html")
-
-    @flask_app.get("/health")
-    def health():
-        return jsonify(health_payload())
-
-    @flask_app.get("/tip")
-    def tip():
-        return jsonify({"address": tip_address()})
-
-    @flask_app.post("/webhook")
-    def webhook():
-        payload = request.get_json(silent=True)
-        if payload is None:
-            return jsonify({"error": "invalid JSON body"}), 400
-        try:
-            result = evaluate(payload)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except UpstreamError as exc:
-            return jsonify({"error": str(exc)}), 502
-        return jsonify(result), 200
+    rules = [("GET", "/"), ("GET", "/health"), ("GET", "/tip"),
+             ("GET", "/api/config"), ("POST", "/api/config"),
+             ("POST", "/api/check"), ("POST", "/webhook"),
+             ("POST", "/api/test-alert")]
+    for method, rule in rules:
+        flask_app.add_url_rule(rule, f"{method}:{rule}", bridge(method),
+                               methods=[method])
 
 
 if HAS_FLASK:
@@ -177,6 +274,8 @@ if HAS_FLASK:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    """Stdlib fallback server delegating every request to dispatch()."""
+
     def _serve(self, method):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode() if length else None
@@ -198,15 +297,12 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
-def make_server(host="0.0.0.0", port=8080):
-    """Stdlib fallback HTTP server, used when Flask is unavailable."""
-    return ThreadingHTTPServer((host, port), _Handler)
+def main(host="0.0.0.0", port=8000):
+    """Run the stdlib fallback server (used when Flask is missing)."""
+    server = ThreadingHTTPServer((host, port), _Handler)
+    print(f"AlertUSDC listening on http://{host}:{port}")
+    server.serve_forever()
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8080"))
-    if HAS_FLASK:
-        app.run(host="0.0.0.0", port=port)
-    else:
-        print(f"Flask not installed; serving stdlib fallback on :{port}")
-        make_server(port=port).serve_forever()
+    main()
